@@ -9,7 +9,7 @@ from urllib.parse import quote
 import pandas as pd
 import requests
 import streamlit as st
-from groq import Groq
+from groq import BadRequestError, Groq
 from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import (
     Crippen,
@@ -28,7 +28,7 @@ RDLogger.DisableLog("rdApp.*")
 # Constants
 # ----------------------------------------------------------------------------
 MODEL = "openai/gpt-oss-120b"
-MAX_AGENT_STEPS = 6
+MAX_AGENT_STEPS = 10
 MAX_INPUT_CHARS = 300
 MAX_SMILES_CHARS = 500
 MAX_MOLECULES_SHOWN = 4
@@ -56,10 +56,11 @@ SYSTEM_PROMPT = """You are an expert cheminformatics educator and agent. You exp
 
 TOOL RULES
 - Never invent numbers. Every molecular property, formula, weight or similarity score you state MUST come from a tool result.
-- If the user gives a molecule NAME, call lookup_molecule first, then pass the returned SMILES to the other tools.
-- If the user gives a SMILES string, skip lookup_molecule and call calculate_properties directly.
+- The tools calculate_properties, check_drug_likeness and compare_molecules accept either a molecule NAME or a SMILES string, so you can pass the name the user gave directly. Do not retype long SMILES strings yourself.
+- Use lookup_molecule only when you want PubChem identity details (IUPAC name, link).
+- Use the exact parameter names from the tool definitions.
 - For a single molecule: call calculate_properties and check_drug_likeness.
-- For a comparison of two molecules: look up / calculate both, call check_drug_likeness for both, then call compare_molecules.
+- For a comparison of two molecules: call calculate_properties and check_drug_likeness for both, then compare_molecules. Call several tools at once when you can.
 - If a tool returns an error, tell the user plainly and suggest a fix (different name, check the SMILES).
 
 ANSWER FORMAT (Markdown, under about 350 words)
@@ -93,11 +94,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "calculate_properties",
-            "description": "Calculate molecular properties with RDKit from a SMILES string: formula, molecular weight, logP, TPSA, H-bond donors/acceptors, rotatable bonds, rings, heavy atoms, QED.",
+            "description": "Calculate molecular properties with RDKit: formula, molecular weight, logP, TPSA, H-bond donors/acceptors, rotatable bonds, rings, heavy atoms, QED. Accepts a molecule name or a SMILES string.",
             "parameters": {
                 "type": "object",
-                "properties": {"smiles": {"type": "string", "description": "A valid SMILES string."}},
-                "required": ["smiles"],
+                "properties": {"molecule": {"type": "string", "description": "A molecule name (e.g. 'glucose') or a SMILES string."}},
+                "required": ["molecule"],
             },
         },
     },
@@ -105,11 +106,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "check_drug_likeness",
-            "description": "Apply Lipinski's rule of five (plus Veber rules and QED) to a SMILES string and report violations.",
+            "description": "Apply Lipinski's rule of five (plus Veber rules and QED) to a molecule and report violations. Accepts a molecule name or a SMILES string.",
             "parameters": {
                 "type": "object",
-                "properties": {"smiles": {"type": "string", "description": "A valid SMILES string."}},
-                "required": ["smiles"],
+                "properties": {"molecule": {"type": "string", "description": "A molecule name or a SMILES string."}},
+                "required": ["molecule"],
             },
         },
     },
@@ -117,14 +118,14 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "compare_molecules",
-            "description": "Compute Tanimoto similarity (Morgan fingerprints, radius 2) between two molecules given as SMILES strings.",
+            "description": "Compute Tanimoto similarity (Morgan fingerprints, radius 2) between two molecules. Each can be a molecule name or a SMILES string.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "smiles_a": {"type": "string", "description": "SMILES of the first molecule."},
-                    "smiles_b": {"type": "string", "description": "SMILES of the second molecule."},
+                    "molecule_a": {"type": "string", "description": "Name or SMILES of the first molecule."},
+                    "molecule_b": {"type": "string", "description": "Name or SMILES of the second molecule."},
                 },
-                "required": ["smiles_a", "smiles_b"],
+                "required": ["molecule_a", "molecule_b"],
             },
         },
     },
@@ -252,13 +253,40 @@ def get_entry(ctx: dict, smiles: str):
     return entry, mol, None
 
 
+def first_arg(args: dict, *keys: str) -> str:
+    """Return the first non-empty argument among several accepted names (models sometimes rename them)."""
+    for key in keys:
+        value = args.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def resolve_entry(ctx: dict, text: str):
+    """Accept a SMILES string OR a molecule name. Returns (entry, mol, error)."""
+    text = (text or "").strip()
+    if not text:
+        return None, None, "Empty molecule."
+    if len(text) <= MAX_SMILES_CHARS and Chem.MolFromSmiles(text) is not None:
+        return get_entry(ctx, text)
+    found = pubchem_lookup(text)
+    if "error" in found:
+        return None, None, f"'{text[:60]}' is not a valid SMILES string, and PubChem lookup failed: {found['error']}"
+    entry, mol, error = get_entry(ctx, found["smiles"])
+    if error:
+        return None, None, error
+    entry["name"] = found["title"]
+    entry["cid"] = found.get("pubchem_cid")
+    return entry, mol, None
+
+
 # ----------------------------------------------------------------------------
 # Agent tools
 # ----------------------------------------------------------------------------
 def execute_tool(name: str, args: dict, ctx: dict) -> dict:
     try:
         if name == "lookup_molecule":
-            result = pubchem_lookup(args.get("name", ""))
+            result = pubchem_lookup(first_arg(args, "name", "molecule"))
             if "error" in result:
                 return result
             entry, _, error = get_entry(ctx, result["smiles"])
@@ -269,14 +297,14 @@ def execute_tool(name: str, args: dict, ctx: dict) -> dict:
             return result
 
         if name == "calculate_properties":
-            entry, mol, error = get_entry(ctx, args.get("smiles", ""))
+            entry, mol, error = resolve_entry(ctx, first_arg(args, "molecule", "smiles", "name"))
             if error:
                 return {"error": error}
             entry["props"] = compute_properties(mol)
             return {"smiles": entry["smiles"], **entry["props"]}
 
         if name == "check_drug_likeness":
-            entry, mol, error = get_entry(ctx, args.get("smiles", ""))
+            entry, mol, error = resolve_entry(ctx, first_arg(args, "molecule", "smiles", "name"))
             if error:
                 return {"error": error}
             if entry["props"] is None:
@@ -285,10 +313,10 @@ def execute_tool(name: str, args: dict, ctx: dict) -> dict:
             return {"smiles": entry["smiles"], **entry["druglike"]}
 
         if name == "compare_molecules":
-            entry_a, mol_a, error = get_entry(ctx, args.get("smiles_a", ""))
+            entry_a, mol_a, error = resolve_entry(ctx, first_arg(args, "molecule_a", "smiles_a", "smiles1", "a"))
             if error:
                 return {"error": f"First molecule: {error}"}
-            entry_b, mol_b, error = get_entry(ctx, args.get("smiles_b", ""))
+            entry_b, mol_b, error = resolve_entry(ctx, first_arg(args, "molecule_b", "smiles_b", "smiles2", "b"))
             if error:
                 return {"error": f"Second molecule: {error}"}
             generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
@@ -316,14 +344,27 @@ def run_agent(client: Groq, user_query: str):
     ]
 
     for _ in range(MAX_AGENT_STEPS):
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            tools=TOOLS,
-            tool_choice="auto",
-            temperature=0.2,
-            max_completion_tokens=2000,
-        )
+        try:
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=TOOLS,
+                tool_choice="auto",
+                temperature=0.2,
+                max_completion_tokens=2000,
+            )
+        except BadRequestError as exc:
+            if "tool_use_failed" in str(exc):
+                # The model produced a malformed tool call: nudge it and let it try again.
+                ctx["trace"].append("malformed tool call from the model -> retrying")
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Your last tool call was malformed. Call the tool again using the exact parameter names and pass molecule NAMES instead of long SMILES strings.",
+                    }
+                )
+                continue
+            raise
         message = response.choices[0].message
 
         if not message.tool_calls:
@@ -354,12 +395,28 @@ def run_agent(client: Groq, user_query: str):
             ctx["trace"].append(f"{call.function.name}({short_args}) -> {status}")
             messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
 
-    # Step limit reached: ask for the final answer without tools.
-    messages.append({"role": "user", "content": "Write your final explanation now using the data gathered so far."})
-    response = client.chat.completions.create(
-        model=MODEL, messages=messages, temperature=0.2, max_completion_tokens=2000
+    # Step limit reached: ask for the final answer. Tools are listed but disabled so the model cannot call them.
+    messages.append(
+        {
+            "role": "user",
+            "content": "Do not call any more tools. Write your final explanation now using only the data gathered so far.",
+        }
     )
-    return (response.choices[0].message.content or "").strip(), ctx
+    try:
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="none",
+            temperature=0.2,
+            max_completion_tokens=2000,
+        )
+        answer = (response.choices[0].message.content or "").strip()
+    except BadRequestError:
+        answer = ""
+    if not answer:
+        answer = "The agent ran out of steps before writing an explanation. The structures and calculated values above are still valid - try rephrasing or simplifying your request."
+    return answer, ctx
 
 
 # ----------------------------------------------------------------------------
