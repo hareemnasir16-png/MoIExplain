@@ -336,8 +336,14 @@ def execute_tool(name: str, args: dict, ctx: dict) -> dict:
         return {"error": f"Tool '{name}' failed: {exc}"}
 
 
-def run_agent(client: Groq, user_query: str):
+def run_agent(client: Groq, user_query: str, on_step=None):
     ctx = {"mols": {}, "similarity": None, "trace": []}
+
+    def log_step(line: str) -> None:
+        ctx["trace"].append(line)
+        if on_step:
+            on_step(line)
+
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_query},
@@ -356,7 +362,7 @@ def run_agent(client: Groq, user_query: str):
         except BadRequestError as exc:
             if "tool_use_failed" in str(exc):
                 # The model produced a malformed tool call: nudge it and let it try again.
-                ctx["trace"].append("malformed tool call from the model -> retrying")
+                log_step("malformed tool call from the model -> retrying")
                 messages.append(
                     {
                         "role": "user",
@@ -392,7 +398,7 @@ def run_agent(client: Groq, user_query: str):
             result = execute_tool(call.function.name, args, ctx)
             short_args = ", ".join(f"{k}={str(v)[:40]}" for k, v in args.items())
             status = "error" if "error" in result else "ok"
-            ctx["trace"].append(f"{call.function.name}({short_args}) -> {status}")
+            log_step(f"{call.function.name}({short_args}) -> {status}")
             messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
 
     # Step limit reached: ask for the final answer. Tools are listed but disabled so the model cannot call them.
@@ -422,8 +428,37 @@ def run_agent(client: Groq, user_query: str):
 # ----------------------------------------------------------------------------
 # UI
 # ----------------------------------------------------------------------------
+LIPINSKI_RULES = [
+    ("Molecular weight", "mol_weight", 500, " Da"),
+    ("LogP", "logp", 5, ""),
+    ("H-bond donors", "h_bond_donors", 5, ""),
+    ("H-bond acceptors", "h_bond_acceptors", 10, ""),
+]
+
+HERO_HTML = """
+<style>
+.hero-title { font-size: 2.2rem; font-weight: 800; margin: 0 0 0.1rem 0; }
+.hero-grad { background: linear-gradient(90deg, #0ea5e9, #8b5cf6);
+             -webkit-background-clip: text; background-clip: text;
+             -webkit-text-fill-color: transparent; color: transparent; }
+.hero-sub { opacity: 0.75; margin: 0 0 1rem 0; }
+</style>
+<p class="hero-title"><span>🧪</span> <span class="hero-grad">Molecule Explainer Agent</span></p>
+<p class="hero-sub">An AI agent that looks up molecules, calculates their properties and explains them in plain language.</p>
+"""
+
+
 def set_query(text: str) -> None:
     st.session_state["query"] = text
+    st.session_state["auto_run"] = True
+
+
+def lipinski_bars(props: dict) -> None:
+    for label, key, limit, unit in LIPINSKI_RULES:
+        value = props[key]
+        icon = "✅" if value <= limit else "❌"
+        fraction = min(max(value / limit, 0.0), 1.0)
+        st.progress(fraction, text=f"{icon} {label}: {value}{unit} (limit {limit})")
 
 
 def render_results(result: dict) -> None:
@@ -434,44 +469,49 @@ def render_results(result: dict) -> None:
         columns = st.columns(len(mols))
         for column, entry in zip(columns, mols):
             with column:
-                mol = Chem.MolFromSmiles(entry["smiles"])
-                if mol is not None:
-                    st.image(Draw.MolToImage(mol, size=(300, 300)), width=220)
-                st.markdown(f"**{entry['name']}**")
-                if entry["props"]:
-                    st.caption(entry["props"]["formula"])
-
-    with_props = [m for m in mols if m["props"]]
-    if with_props:
-        table = {}
-        for entry in with_props:
-            label = entry["name"]
-            while label in table:
-                label += " "
-            table[label] = {PROP_LABELS[k]: entry["props"][k] for k in PROP_LABELS}
-        st.subheader("Properties")
-        st.dataframe(pd.DataFrame(table).astype(str))
-
-    with_druglike = [m for m in mols if m["druglike"]]
-    for entry in with_druglike:
-        info = entry["druglike"]
-        if info["passes_lipinski"]:
-            st.success(f"{entry['name']}: passes Lipinski's rule of five ({info['lipinski_violations']} violation(s)).")
-        else:
-            st.warning(
-                f"{entry['name']}: {info['lipinski_violations']} Lipinski violations - "
-                + "; ".join(info["violated_rules"])
-            )
+                with st.container(border=True):
+                    mol = Chem.MolFromSmiles(entry["smiles"])
+                    if mol is not None:
+                        st.image(Draw.MolToImage(mol, size=(400, 400)), width=220)
+                    st.markdown(f"**{entry['name']}**")
+                    if entry["props"]:
+                        st.caption(entry["props"]["formula"])
+                        lipinski_bars(entry["props"])
+                    info = entry["druglike"]
+                    if info:
+                        if info["passes_lipinski"]:
+                            st.success(f"Passes Lipinski ({info['lipinski_violations']} violation(s))")
+                        else:
+                            st.warning(f"{info['lipinski_violations']} Lipinski violations")
 
     if ctx["similarity"]:
         sim = ctx["similarity"]
-        st.metric(f"Tanimoto similarity: {sim['a']} vs {sim['b']}", sim["score"])
-        st.caption(f"Interpretation: {sim['level']} (Morgan fingerprints, radius 2).")
+        with st.container(border=True):
+            st.metric(f"Tanimoto similarity: {sim['a']} vs {sim['b']}", sim["score"])
+            st.progress(min(max(sim["score"], 0.0), 1.0))
+            st.caption(f"Interpretation: {sim['level']} (Morgan fingerprints, radius 2).")
 
-    st.subheader("Explanation")
-    st.markdown(result["answer"])
+    tab_explain, tab_props, tab_steps = st.tabs(["💬 Explanation", "📊 Properties", "🔧 Agent steps"])
 
-    with st.expander("Agent steps (tools called)"):
+    with tab_explain:
+        st.markdown(result["answer"])
+
+    with tab_props:
+        with_props = [m for m in mols if m["props"]]
+        if with_props:
+            table = {}
+            for entry in with_props:
+                label = entry["name"]
+                while label in table:
+                    label += " "
+                table[label] = {PROP_LABELS[k]: entry["props"][k] for k in PROP_LABELS}
+            df = pd.DataFrame(table)
+            st.dataframe(df.astype(str))
+            st.download_button("Download as CSV", df.to_csv().encode("utf-8"), "molecule_properties.csv", "text/csv")
+        else:
+            st.write("No properties were calculated for this request.")
+
+    with tab_steps:
         if ctx["trace"]:
             for line in ctx["trace"]:
                 st.code(line, language=None)
@@ -486,8 +526,18 @@ def render_results(result: dict) -> None:
 
 
 def main() -> None:
-    st.title("🧪 Molecule Explainer Agent")
-    st.caption("Type a molecule name, paste a SMILES string, or ask to compare two molecules.")
+    st.markdown(HERO_HTML, unsafe_allow_html=True)
+
+    with st.sidebar:
+        st.header("How it works")
+        st.markdown(
+            "1. You enter a molecule name, a SMILES string, or a comparison.\n"
+            "2. The AI agent decides which tools to call.\n"
+            "3. **PubChem** supplies identity data.\n"
+            "4. **RDKit** calculates properties, drug-likeness and similarity.\n"
+            "5. The agent explains the results in plain language."
+        )
+        st.caption("Built for the lablab.ai Agent Stack 48 hackathon.")
 
     api_key = get_secret("GROQ_API_KEY")
     if not api_key:
@@ -496,15 +546,28 @@ def main() -> None:
 
     st.session_state.setdefault("query", "")
 
-    st.text_input("Enter a molecule or a comparison", key="query", placeholder="e.g. caffeine, or: compare aspirin and paracetamol")
+    with st.form("search_form"):
+        st.text_input(
+            "Enter a molecule or a comparison",
+            key="query",
+            placeholder="e.g. caffeine, or: compare ibuprofen and naproxen",
+        )
+        submitted = st.form_submit_button("Explain Molecule", type="primary")
 
-    example_columns = st.columns(3)
-    examples = [("Aspirin", "aspirin"), ("Caffeine", "caffeine"), ("Aspirin vs paracetamol", "Compare aspirin and paracetamol")]
+    st.caption("Or try an example:")
+    examples = [
+        ("Aspirin", "aspirin"),
+        ("Caffeine", "caffeine"),
+        ("Ibuprofen vs naproxen", "Compare ibuprofen and naproxen"),
+    ]
+    example_columns = st.columns(len(examples))
     for column, (label, text) in zip(example_columns, examples):
         with column:
             st.button(label, on_click=set_query, args=(text,), key=f"example_{label}")
 
-    if st.button("Explain Molecule", type="primary"):
+    auto_run = st.session_state.pop("auto_run", False)
+
+    if submitted or auto_run:
         query = st.session_state["query"].strip()
         if not query:
             st.warning("Please enter a molecule name, SMILES string or comparison first.")
@@ -512,8 +575,17 @@ def main() -> None:
             st.warning(f"Please keep your input under {MAX_INPUT_CHARS} characters.")
         else:
             try:
-                with st.spinner("The agent is looking up and analysing the molecule..."):
-                    answer, ctx = run_agent(get_client(api_key), query)
+                with st.status("Agent is working...", expanded=True) as status:
+
+                    def on_step(line: str) -> None:
+                        st.write(f"🔧 {line}")
+
+                    try:
+                        answer, ctx = run_agent(get_client(api_key), query, on_step=on_step)
+                    except Exception:
+                        status.update(label="The agent hit an error", state="error")
+                        raise
+                    status.update(label="Done - see the results below", state="complete", expanded=False)
                 st.session_state["result"] = {"answer": answer, "ctx": ctx}
             except Exception as exc:
                 st.session_state.pop("result", None)
@@ -521,6 +593,8 @@ def main() -> None:
 
     if st.session_state.get("result"):
         render_results(st.session_state["result"])
+    else:
+        st.info("Enter a molecule above and press Enter, or tap one of the examples.")
 
 
 main()
