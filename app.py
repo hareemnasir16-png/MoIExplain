@@ -1,0 +1,469 @@
+"""Molecule Explainer Agent
+Streamlit + Groq (tool-calling agent) + RDKit + PubChem.
+"""
+
+import json
+import os
+from urllib.parse import quote
+
+import pandas as pd
+import requests
+import streamlit as st
+from groq import Groq
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import (
+    Crippen,
+    Descriptors,
+    Draw,
+    Lipinski,
+    QED,
+    rdFingerprintGenerator,
+    rdMolDescriptors,
+)
+
+st.set_page_config(page_title="Molecule Explainer Agent", page_icon="🧪", layout="centered")
+RDLogger.DisableLog("rdApp.*")
+
+# ----------------------------------------------------------------------------
+# Constants
+# ----------------------------------------------------------------------------
+MODEL = "openai/gpt-oss-120b"
+MAX_AGENT_STEPS = 6
+MAX_INPUT_CHARS = 300
+MAX_SMILES_CHARS = 500
+MAX_MOLECULES_SHOWN = 4
+
+PUBCHEM_URL = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{name}/property/{props}/JSON"
+PUBCHEM_PROPERTY_SETS = (
+    "SMILES,MolecularFormula,MolecularWeight,IUPACName,Title",
+    "IsomericSMILES,MolecularFormula,MolecularWeight,IUPACName,Title",
+)
+
+PROP_LABELS = {
+    "mol_weight": "Molecular weight (Da)",
+    "logp": "LogP (lipophilicity)",
+    "tpsa": "TPSA (Å²)",
+    "h_bond_donors": "H-bond donors",
+    "h_bond_acceptors": "H-bond acceptors",
+    "rotatable_bonds": "Rotatable bonds",
+    "ring_count": "Rings",
+    "aromatic_rings": "Aromatic rings",
+    "heavy_atoms": "Heavy atoms",
+    "qed": "QED (0-1)",
+}
+
+SYSTEM_PROMPT = """You are an expert cheminformatics educator and agent. You explain molecules in plain, friendly language for students, pharmacy/biology people and curious users.
+
+TOOL RULES
+- Never invent numbers. Every molecular property, formula, weight or similarity score you state MUST come from a tool result.
+- If the user gives a molecule NAME, call lookup_molecule first, then pass the returned SMILES to the other tools.
+- If the user gives a SMILES string, skip lookup_molecule and call calculate_properties directly.
+- For a single molecule: call calculate_properties and check_drug_likeness.
+- For a comparison of two molecules: look up / calculate both, call check_drug_likeness for both, then call compare_molecules.
+- If a tool returns an error, tell the user plainly and suggest a fix (different name, check the SMILES).
+
+ANSWER FORMAT (Markdown, under about 350 words)
+1. **What it is** - 1-2 sentences (identity, formula, common use if you know it with confidence).
+2. **Key properties** - short bullets; explain what each value MEANS (e.g. logP = how fat-loving it is, TPSA = polarity and membrane permeability hint).
+3. **Drug-likeness** - state the Lipinski result and which rules (if any) were violated.
+4. **Takeaway** - one or two sentences.
+For comparisons, use a short side-by-side bullet list and interpret the Tanimoto similarity (about 0.7+ = very similar, 0.4-0.7 = moderate, below 0.4 = structurally different).
+
+HONESTY AND SAFETY
+- Say that Lipinski's rule is a rule of thumb, not proof that a molecule works as a drug.
+- Properties are calculated by RDKit (approximate); identity data comes from PubChem.
+- Give no medical advice, dosing, synthesis routes, production methods or weapon-related guidance. If asked, decline briefly and offer to explain the molecule's properties instead.
+- If the request is not about chemistry or molecules, politely say you only explain molecules.
+"""
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_molecule",
+            "description": "Look up a molecule by common or IUPAC name on PubChem. Returns SMILES, formula, molecular weight, IUPAC name and PubChem CID.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Molecule name, e.g. 'aspirin' or 'caffeine'."}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate_properties",
+            "description": "Calculate molecular properties with RDKit from a SMILES string: formula, molecular weight, logP, TPSA, H-bond donors/acceptors, rotatable bonds, rings, heavy atoms, QED.",
+            "parameters": {
+                "type": "object",
+                "properties": {"smiles": {"type": "string", "description": "A valid SMILES string."}},
+                "required": ["smiles"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_drug_likeness",
+            "description": "Apply Lipinski's rule of five (plus Veber rules and QED) to a SMILES string and report violations.",
+            "parameters": {
+                "type": "object",
+                "properties": {"smiles": {"type": "string", "description": "A valid SMILES string."}},
+                "required": ["smiles"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_molecules",
+            "description": "Compute Tanimoto similarity (Morgan fingerprints, radius 2) between two molecules given as SMILES strings.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "smiles_a": {"type": "string", "description": "SMILES of the first molecule."},
+                    "smiles_b": {"type": "string", "description": "SMILES of the second molecule."},
+                },
+                "required": ["smiles_a", "smiles_b"],
+            },
+        },
+    },
+]
+
+
+# ----------------------------------------------------------------------------
+# Secrets
+# ----------------------------------------------------------------------------
+def clean_ascii(value) -> str:
+    """Strip non-ASCII characters so HTTP headers never crash on ASCII encoding."""
+    return "".join(ch for ch in str(value) if ord(ch) < 128).strip()
+
+
+def get_secret(name: str) -> str:
+    value = None
+    try:
+        value = st.secrets[name]
+    except Exception:
+        value = None
+    if not value:
+        value = os.environ.get(name, "")
+    return clean_ascii(value)
+
+
+@st.cache_resource
+def get_client(api_key: str) -> Groq:
+    return Groq(api_key=api_key)
+
+
+# ----------------------------------------------------------------------------
+# Chemistry helpers (RDKit + PubChem)
+# ----------------------------------------------------------------------------
+def pubchem_lookup(name: str) -> dict:
+    name = name.strip()
+    if not name:
+        return {"error": "Empty molecule name."}
+    last_status = None
+    for props in PUBCHEM_PROPERTY_SETS:
+        url = PUBCHEM_URL.format(name=quote(name, safe=""), props=props)
+        try:
+            response = requests.get(url, timeout=15)
+        except requests.RequestException as exc:
+            return {"error": f"Could not reach PubChem: {exc}"}
+        if response.status_code == 404:
+            return {"error": f"PubChem has no compound named '{name}'. Try another name or paste a SMILES string."}
+        if response.ok:
+            try:
+                p = response.json()["PropertyTable"]["Properties"][0]
+            except (KeyError, IndexError, ValueError):
+                return {"error": "Unexpected response format from PubChem."}
+            smiles = p.get("SMILES") or p.get("IsomericSMILES") or p.get("ConnectivitySMILES") or p.get("CanonicalSMILES")
+            if not smiles:
+                return {"error": "PubChem returned no structure for this compound."}
+            cid = p.get("CID")
+            return {
+                "title": p.get("Title") or name,
+                "iupac_name": p.get("IUPACName", ""),
+                "smiles": smiles,
+                "formula": p.get("MolecularFormula", ""),
+                "pubchem_molecular_weight": p.get("MolecularWeight", ""),
+                "pubchem_cid": cid,
+                "pubchem_link": f"https://pubchem.ncbi.nlm.nih.gov/compound/{cid}" if cid else "",
+            }
+        last_status = response.status_code
+    return {"error": f"PubChem request failed with HTTP status {last_status}."}
+
+
+def parse_smiles(smiles: str):
+    smiles = (smiles or "").strip()
+    if not smiles:
+        return None, "Empty SMILES string."
+    if len(smiles) > MAX_SMILES_CHARS:
+        return None, "SMILES string is too long."
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None, f"RDKit could not parse the SMILES string '{smiles[:60]}'."
+    return mol, None
+
+
+def compute_properties(mol) -> dict:
+    return {
+        "formula": rdMolDescriptors.CalcMolFormula(mol),
+        "mol_weight": round(Descriptors.MolWt(mol), 2),
+        "logp": round(Crippen.MolLogP(mol), 2),
+        "tpsa": round(rdMolDescriptors.CalcTPSA(mol), 2),
+        "h_bond_donors": Lipinski.NumHDonors(mol),
+        "h_bond_acceptors": Lipinski.NumHAcceptors(mol),
+        "rotatable_bonds": Lipinski.NumRotatableBonds(mol),
+        "ring_count": rdMolDescriptors.CalcNumRings(mol),
+        "aromatic_rings": rdMolDescriptors.CalcNumAromaticRings(mol),
+        "heavy_atoms": mol.GetNumHeavyAtoms(),
+        "qed": round(QED.qed(mol), 2),
+    }
+
+
+def lipinski_check(props: dict) -> dict:
+    rules = {
+        "Molecular weight <= 500 Da": props["mol_weight"] <= 500,
+        "LogP <= 5": props["logp"] <= 5,
+        "H-bond donors <= 5": props["h_bond_donors"] <= 5,
+        "H-bond acceptors <= 10": props["h_bond_acceptors"] <= 10,
+    }
+    violated = [rule for rule, ok in rules.items() if not ok]
+    veber_ok = props["tpsa"] <= 140 and props["rotatable_bonds"] <= 10
+    return {
+        "lipinski_violations": len(violated),
+        "violated_rules": violated,
+        "passes_lipinski": len(violated) <= 1,
+        "passes_veber_tpsa_le_140_and_rotatable_le_10": veber_ok,
+        "qed": props["qed"],
+    }
+
+
+def get_entry(ctx: dict, smiles: str):
+    """Parse SMILES, return (entry, mol, error). Entries are keyed by canonical SMILES."""
+    mol, error = parse_smiles(smiles)
+    if error:
+        return None, None, error
+    key = Chem.MolToSmiles(mol)
+    entry = ctx["mols"].setdefault(
+        key,
+        {"smiles": key, "name": key if len(key) <= 28 else key[:25] + "...", "props": None, "druglike": None},
+    )
+    return entry, mol, None
+
+
+# ----------------------------------------------------------------------------
+# Agent tools
+# ----------------------------------------------------------------------------
+def execute_tool(name: str, args: dict, ctx: dict) -> dict:
+    try:
+        if name == "lookup_molecule":
+            result = pubchem_lookup(args.get("name", ""))
+            if "error" in result:
+                return result
+            entry, _, error = get_entry(ctx, result["smiles"])
+            if error:
+                return {"error": error}
+            entry["name"] = result["title"]
+            entry["cid"] = result.get("pubchem_cid")
+            return result
+
+        if name == "calculate_properties":
+            entry, mol, error = get_entry(ctx, args.get("smiles", ""))
+            if error:
+                return {"error": error}
+            entry["props"] = compute_properties(mol)
+            return {"smiles": entry["smiles"], **entry["props"]}
+
+        if name == "check_drug_likeness":
+            entry, mol, error = get_entry(ctx, args.get("smiles", ""))
+            if error:
+                return {"error": error}
+            if entry["props"] is None:
+                entry["props"] = compute_properties(mol)
+            entry["druglike"] = lipinski_check(entry["props"])
+            return {"smiles": entry["smiles"], **entry["druglike"]}
+
+        if name == "compare_molecules":
+            entry_a, mol_a, error = get_entry(ctx, args.get("smiles_a", ""))
+            if error:
+                return {"error": f"First molecule: {error}"}
+            entry_b, mol_b, error = get_entry(ctx, args.get("smiles_b", ""))
+            if error:
+                return {"error": f"Second molecule: {error}"}
+            generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+            score = DataStructs.TanimotoSimilarity(generator.GetFingerprint(mol_a), generator.GetFingerprint(mol_b))
+            score = round(float(score), 3)
+            if score >= 0.7:
+                level = "very similar"
+            elif score >= 0.4:
+                level = "moderately similar"
+            else:
+                level = "structurally different"
+            ctx["similarity"] = {"a": entry_a["name"], "b": entry_b["name"], "score": score, "level": level}
+            return {"tanimoto_similarity": score, "interpretation": level}
+
+        return {"error": f"Unknown tool '{name}'."}
+    except Exception as exc:  # keep the agent alive on unexpected tool failures
+        return {"error": f"Tool '{name}' failed: {exc}"}
+
+
+def run_agent(client: Groq, user_query: str):
+    ctx = {"mols": {}, "similarity": None, "trace": []}
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_query},
+    ]
+
+    for _ in range(MAX_AGENT_STEPS):
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            temperature=0.2,
+            max_completion_tokens=2000,
+        )
+        message = response.choices[0].message
+
+        if not message.tool_calls:
+            return (message.content or "").strip(), ctx
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.function.name, "arguments": call.function.arguments},
+                    }
+                    for call in message.tool_calls
+                ],
+            }
+        )
+        for call in message.tool_calls:
+            try:
+                args = json.loads(call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            result = execute_tool(call.function.name, args, ctx)
+            short_args = ", ".join(f"{k}={str(v)[:40]}" for k, v in args.items())
+            status = "error" if "error" in result else "ok"
+            ctx["trace"].append(f"{call.function.name}({short_args}) -> {status}")
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
+
+    # Step limit reached: ask for the final answer without tools.
+    messages.append({"role": "user", "content": "Write your final explanation now using the data gathered so far."})
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=0.2, max_completion_tokens=2000
+    )
+    return (response.choices[0].message.content or "").strip(), ctx
+
+
+# ----------------------------------------------------------------------------
+# UI
+# ----------------------------------------------------------------------------
+def set_query(text: str) -> None:
+    st.session_state["query"] = text
+
+
+def render_results(result: dict) -> None:
+    ctx = result["ctx"]
+    mols = list(ctx["mols"].values())[:MAX_MOLECULES_SHOWN]
+
+    if mols:
+        columns = st.columns(len(mols))
+        for column, entry in zip(columns, mols):
+            with column:
+                mol = Chem.MolFromSmiles(entry["smiles"])
+                if mol is not None:
+                    st.image(Draw.MolToImage(mol, size=(300, 300)), width=220)
+                st.markdown(f"**{entry['name']}**")
+                if entry["props"]:
+                    st.caption(entry["props"]["formula"])
+
+    with_props = [m for m in mols if m["props"]]
+    if with_props:
+        table = {}
+        for entry in with_props:
+            label = entry["name"]
+            while label in table:
+                label += " "
+            table[label] = {PROP_LABELS[k]: entry["props"][k] for k in PROP_LABELS}
+        st.subheader("Properties")
+        st.dataframe(pd.DataFrame(table).astype(str))
+
+    with_druglike = [m for m in mols if m["druglike"]]
+    for entry in with_druglike:
+        info = entry["druglike"]
+        if info["passes_lipinski"]:
+            st.success(f"{entry['name']}: passes Lipinski's rule of five ({info['lipinski_violations']} violation(s)).")
+        else:
+            st.warning(
+                f"{entry['name']}: {info['lipinski_violations']} Lipinski violations - "
+                + "; ".join(info["violated_rules"])
+            )
+
+    if ctx["similarity"]:
+        sim = ctx["similarity"]
+        st.metric(f"Tanimoto similarity: {sim['a']} vs {sim['b']}", sim["score"])
+        st.caption(f"Interpretation: {sim['level']} (Morgan fingerprints, radius 2).")
+
+    st.subheader("Explanation")
+    st.markdown(result["answer"])
+
+    with st.expander("Agent steps (tools called)"):
+        if ctx["trace"]:
+            for line in ctx["trace"]:
+                st.code(line, language=None)
+        else:
+            st.write("The agent answered without calling any tools.")
+
+    st.caption(
+        "Identity data comes from PubChem; properties are calculated by RDKit and are approximate. "
+        "Lipinski's rule is a rule of thumb, not proof that a molecule works as a drug. "
+        "For education only - not medical or safety advice."
+    )
+
+
+def main() -> None:
+    st.title("🧪 Molecule Explainer Agent")
+    st.caption("Type a molecule name, paste a SMILES string, or ask to compare two molecules.")
+
+    api_key = get_secret("GROQ_API_KEY")
+    if not api_key:
+        st.error("This app is not configured yet (missing GROQ_API_KEY). The developer needs to add it under Secrets.")
+        st.stop()
+
+    st.session_state.setdefault("query", "")
+
+    st.text_input("Enter a molecule or a comparison", key="query", placeholder="e.g. caffeine, or: compare aspirin and paracetamol")
+
+    example_columns = st.columns(3)
+    examples = [("Aspirin", "aspirin"), ("Caffeine", "caffeine"), ("Aspirin vs paracetamol", "Compare aspirin and paracetamol")]
+    for column, (label, text) in zip(example_columns, examples):
+        with column:
+            st.button(label, on_click=set_query, args=(text,), key=f"example_{label}")
+
+    if st.button("Explain Molecule", type="primary"):
+        query = st.session_state["query"].strip()
+        if not query:
+            st.warning("Please enter a molecule name, SMILES string or comparison first.")
+        elif len(query) > MAX_INPUT_CHARS:
+            st.warning(f"Please keep your input under {MAX_INPUT_CHARS} characters.")
+        else:
+            try:
+                with st.spinner("The agent is looking up and analysing the molecule..."):
+                    answer, ctx = run_agent(get_client(api_key), query)
+                st.session_state["result"] = {"answer": answer, "ctx": ctx}
+            except Exception as exc:
+                st.session_state.pop("result", None)
+                st.error(f"Something went wrong while running the agent: {type(exc).__name__}: {exc}")
+
+    if st.session_state.get("result"):
+        render_results(st.session_state["result"])
+
+
+main()
