@@ -525,19 +525,50 @@ def render_results(result: dict) -> None:
     )
 
 
+GALLERY = [
+    ("Aspirin", "aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
+    ("Caffeine", "caffeine", "CN1C=NC2=C1C(=O)N(C(=O)N2C)C"),
+    ("Ibuprofen", "ibuprofen", "CC(C)Cc1ccc(cc1)C(C)C(=O)O"),
+    ("Paracetamol", "paracetamol", "CC(=O)Nc1ccc(O)cc1"),
+]
+
+
+@st.cache_data(show_spinner=False)
+def gallery_image(smiles: str):
+    return Draw.MolToImage(Chem.MolFromSmiles(smiles), size=(300, 300))
+
+
+def render_landing() -> None:
+    st.subheader("Try a popular molecule")
+    columns = st.columns(len(GALLERY))
+    for column, (label, query, smiles) in zip(columns, GALLERY):
+        with column:
+            with st.container(border=True):
+                st.image(gallery_image(smiles), width=140)
+                st.markdown(f"**{label}**")
+                st.button("Explain", on_click=set_query, args=(query,), key=f"gallery_{label}")
+    st.button(
+        "⚖️ Compare ibuprofen vs naproxen",
+        on_click=set_query,
+        args=("Compare ibuprofen and naproxen",),
+        key="gallery_compare",
+    )
+
+    st.subheader("How it works")
+    steps = [
+        ("🔎 Look up", "Finds your molecule on PubChem from its name."),
+        ("🧮 Calculate", "RDKit works out weight, logP, polarity and drug-likeness."),
+        ("💬 Explain", "The AI agent turns the numbers into a plain-language explanation."),
+    ]
+    for column, (title, text) in zip(st.columns(len(steps)), steps):
+        with column:
+            with st.container(border=True):
+                st.markdown(f"**{title}**")
+                st.caption(text)
+
+
 def main() -> None:
     st.markdown(HERO_HTML, unsafe_allow_html=True)
-
-    with st.sidebar:
-        st.header("How it works")
-        st.markdown(
-            "1. You enter a molecule name, a SMILES string, or a comparison.\n"
-            "2. The AI agent decides which tools to call.\n"
-            "3. **PubChem** supplies identity data.\n"
-            "4. **RDKit** calculates properties, drug-likeness and similarity.\n"
-            "5. The agent explains the results in plain language."
-        )
-        st.caption("Built for the lablab.ai Agent Stack 48 hackathon.")
 
     api_key = get_secret("GROQ_API_KEY")
     if not api_key:
@@ -553,17 +584,6 @@ def main() -> None:
             placeholder="e.g. caffeine, or: compare ibuprofen and naproxen",
         )
         submitted = st.form_submit_button("Explain Molecule", type="primary")
-
-    st.caption("Or try an example:")
-    examples = [
-        ("Aspirin", "aspirin"),
-        ("Caffeine", "caffeine"),
-        ("Ibuprofen vs naproxen", "Compare ibuprofen and naproxen"),
-    ]
-    example_columns = st.columns(len(examples))
-    for column, (label, text) in zip(example_columns, examples):
-        with column:
-            st.button(label, on_click=set_query, args=(text,), key=f"example_{label}")
 
     auto_run = st.session_state.pop("auto_run", False)
 
@@ -594,7 +614,7 @@ def main() -> None:
     if st.session_state.get("result"):
         render_results(st.session_state["result"])
     else:
-        st.info("Enter a molecule above and press Enter, or tap one of the examples.")
+        render_landing()
 
 
 main()
