@@ -435,17 +435,108 @@ LIPINSKI_RULES = [
     ("H-bond acceptors", "h_bond_acceptors", 10, ""),
 ]
 
-HERO_HTML = """
+GALLERY = [
+    ("Aspirin", "aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
+    ("Caffeine", "caffeine", "CN1C=NC2=C1C(=O)N(C(=O)N2C)C"),
+    ("Ibuprofen", "ibuprofen", "CC(C)Cc1ccc(cc1)C(C)C(=O)O"),
+    ("Paracetamol", "paracetamol", "CC(=O)Nc1ccc(O)cc1"),
+]
+
+ACCENTS = ["#6366f1", "#06b6d4", "#ec4899", "#f59e0b"]
+HOW_ACCENTS = ["#10b981", "#8b5cf6", "#0ea5e9"]
+
+BASE_CSS = """
 <style>
-.hero-title { font-size: 2.2rem; font-weight: 800; margin: 0 0 0.1rem 0; }
-.hero-grad { background: linear-gradient(90deg, #0ea5e9, #8b5cf6);
-             -webkit-background-clip: text; background-clip: text;
-             -webkit-text-fill-color: transparent; color: transparent; }
-.hero-sub { opacity: 0.75; margin: 0 0 1rem 0; }
+.stApp {
+  background-image:
+    radial-gradient(circle at 8% 0%, rgba(99,102,241,.14), transparent 38%),
+    radial-gradient(circle at 95% 8%, rgba(6,182,212,.12), transparent 34%);
+}
+[data-testid="stHeader"] { background: transparent; }
+footer { visibility: hidden; }
+.block-container, [data-testid="stMainBlockContainer"] { max-width: 980px !important; padding-top: 1.6rem; }
+
+/* Hero */
+.hero { position: relative; overflow: hidden; color: #fff; padding: 2rem 1.8rem; margin-bottom: 1.2rem;
+  border-radius: 22px; background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 48%, #06b6d4 100%);
+  box-shadow: 0 12px 32px rgba(79,70,229,.32); }
+.hero::after { content: ""; position: absolute; right: -50px; top: -60px; width: 220px; height: 220px;
+  border-radius: 50%; background: rgba(255,255,255,.13); }
+.hero::before { content: ""; position: absolute; right: 90px; bottom: -80px; width: 160px; height: 160px;
+  border-radius: 50%; background: rgba(255,255,255,.08); }
+.hero-pill { display: inline-block; padding: .15rem .75rem; font-size: .76rem; letter-spacing: .04em;
+  border-radius: 999px; background: rgba(255,255,255,.22); }
+.hero-title { font-size: 2.1rem; font-weight: 800; line-height: 1.2; margin: .55rem 0 .35rem 0; color: #fff; }
+.hero-sub { font-size: 1.02rem; opacity: .92; margin: 0; max-width: 34rem; color: #fff; }
+@media (max-width: 640px) { .hero-title { font-size: 1.55rem; } .hero { padding: 1.5rem 1.2rem; } }
+
+/* Section titles */
+.section-title { display: flex; align-items: center; gap: .55rem; font-size: 1.15rem; font-weight: 700; margin: 1.3rem 0 .6rem 0; }
+.section-title::before { content: ""; width: 6px; height: 1.15em; border-radius: 3px;
+  background: linear-gradient(180deg, #6366f1, #06b6d4); }
+
+/* Search form */
+[data-testid="stForm"] { border: 1px solid rgba(99,102,241,.28); border-radius: 18px; padding: 1.1rem 1.2rem;
+  background: rgba(99,102,241,.06); }
+[data-testid="stForm"] input { border-radius: 12px; }
+
+/* Buttons */
+[data-testid="stFormSubmitButton"] button, button[kind="primary"],
+button[data-testid="stBaseButton-primary"], button[data-testid="stBaseButton-primaryFormSubmit"] {
+  background: linear-gradient(90deg, #6366f1, #8b5cf6 55%, #06b6d4); color: #fff; border: 0;
+  border-radius: 12px; font-weight: 600; padding: .5rem 1.5rem; transition: transform .15s, filter .15s; }
+[data-testid="stFormSubmitButton"] button:hover, button[kind="primary"]:hover,
+button[data-testid="stBaseButton-primary"]:hover, button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+  filter: brightness(1.1); transform: translateY(-1px); color: #fff; }
+button[kind="secondary"], button[data-testid="stBaseButton-secondary"] {
+  border-radius: 10px; border: 1px solid rgba(99,102,241,.45); transition: background .15s, transform .15s; }
+button[kind="secondary"]:hover, button[data-testid="stBaseButton-secondary"]:hover {
+  background: rgba(99,102,241,.12); border-color: #6366f1; transform: translateY(-1px); }
+
+/* Cards (keyed containers) */
+div[class*="st-key-card-"] { border: 1px solid rgba(128,128,128,.22); border-radius: 18px; padding: 1rem;
+  background: rgba(99,102,241,.05); transition: transform .18s ease, box-shadow .18s ease; }
+div[class*="st-key-card-gal-"]:hover, div[class*="st-key-card-res-"]:hover {
+  transform: translateY(-3px); box-shadow: 0 10px 24px rgba(0,0,0,.16); }
+div[data-testid="stImage"] img { border-radius: 12px; background: #fff; }
+__ACCENT_RULES__
+
+/* Meters and pills */
+.meter { margin: .45rem 0 .6rem 0; }
+.meter-top { display: flex; justify-content: space-between; font-size: .8rem; margin-bottom: .2rem; }
+.meter-val { opacity: .75; }
+.meter-track { height: 8px; border-radius: 999px; background: rgba(128,128,128,.22); overflow: hidden; }
+.meter-fill { height: 100%; border-radius: 999px; }
+.meter-fill.ok { background: linear-gradient(90deg, #10b981, #06b6d4); }
+.meter-fill.bad { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+.meter-fill.sim { background: linear-gradient(90deg, #6366f1, #ec4899); }
+.pill { display: inline-block; padding: .2rem .7rem; border-radius: 999px; font-size: .78rem; font-weight: 600; margin-top: .3rem; }
+.pill.ok { background: rgba(16,185,129,.16); color: #10b981; }
+.pill.bad { background: rgba(239,68,68,.16); color: #ef4444; }
+
+/* Tabs */
+button[data-baseweb="tab"][aria-selected="true"] { color: #6366f1; font-weight: 700; }
+div[data-baseweb="tab-highlight"] { background: linear-gradient(90deg, #6366f1, #06b6d4); }
 </style>
-<p class="hero-title"><span>🧪</span> <span class="hero-grad">Molecule Explainer Agent</span></p>
-<p class="hero-sub">An AI agent that looks up molecules, calculates their properties and explains them in plain language.</p>
 """
+
+HERO_HTML = """<div class="hero"><span class="hero-pill">AI agent · PubChem · RDKit</span>
+<div class="hero-title">🧪 Molecule Explainer Agent</div>
+<p class="hero-sub">Look up any molecule, calculate its properties, and get a plain-language explanation.</p></div>"""
+
+
+def build_css() -> str:
+    rules = []
+    for i, color in enumerate(ACCENTS):
+        rules.append(f'div[class*="st-key-card-gal-{i}"], div[class*="st-key-card-res-{i}"] {{ border-top: 4px solid {color}; }}')
+    for i, color in enumerate(HOW_ACCENTS):
+        rules.append(f'div[class*="st-key-card-how-{i}"] {{ border-top: 4px solid {color}; }}')
+    rules.append('div[class*="st-key-card-sim"] { border-top: 4px solid #ec4899; }')
+    return BASE_CSS.replace("__ACCENT_RULES__", "\n".join(rules))
+
+
+def section_title(text: str) -> None:
+    st.markdown(f'<div class="section-title">{text}</div>', unsafe_allow_html=True)
 
 
 def set_query(text: str) -> None:
@@ -453,12 +544,58 @@ def set_query(text: str) -> None:
     st.session_state["auto_run"] = True
 
 
+def meter_html(label: str, value_text: str, fraction: float, css_class: str, icon: str = "") -> str:
+    pct = min(max(fraction, 0.0), 1.0) * 100
+    return (
+        f'<div class="meter"><div class="meter-top"><span>{icon} {label}</span>'
+        f'<span class="meter-val">{value_text}</span></div>'
+        f'<div class="meter-track"><div class="meter-fill {css_class}" style="width:{pct:.0f}%"></div></div></div>'
+    )
+
+
 def lipinski_bars(props: dict) -> None:
+    html_parts = []
     for label, key, limit, unit in LIPINSKI_RULES:
         value = props[key]
-        icon = "✅" if value <= limit else "❌"
-        fraction = min(max(value / limit, 0.0), 1.0)
-        st.progress(fraction, text=f"{icon} {label}: {value}{unit} (limit {limit})")
+        ok = value <= limit
+        html_parts.append(
+            meter_html(label, f"{value}{unit} / {limit}", value / limit, "ok" if ok else "bad", "✅" if ok else "❌")
+        )
+    st.markdown("".join(html_parts), unsafe_allow_html=True)
+
+
+@st.cache_data(show_spinner=False)
+def gallery_image(smiles: str):
+    return Draw.MolToImage(Chem.MolFromSmiles(smiles), size=(300, 300))
+
+
+def render_landing() -> None:
+    section_title("Try a popular molecule")
+    columns = st.columns(len(GALLERY))
+    for i, (column, (label, query, smiles)) in enumerate(zip(columns, GALLERY)):
+        with column:
+            with st.container(key=f"card-gal-{i}"):
+                st.image(gallery_image(smiles), width=140)
+                st.markdown(f"**{label}**")
+                st.button("Explain", on_click=set_query, args=(query,), key=f"gallery_{label}")
+    st.button(
+        "⚖️ Compare ibuprofen vs naproxen",
+        on_click=set_query,
+        args=("Compare ibuprofen and naproxen",),
+        key="gallery_compare",
+    )
+
+    section_title("How it works")
+    steps = [
+        ("🔎 Look up", "Finds your molecule on PubChem from its name."),
+        ("🧮 Calculate", "RDKit works out weight, logP, polarity and drug-likeness."),
+        ("💬 Explain", "The AI agent turns the numbers into a plain-language explanation."),
+    ]
+    for i, (column, (title, text)) in enumerate(zip(st.columns(len(steps)), steps)):
+        with column:
+            with st.container(key=f"card-how-{i}"):
+                st.markdown(f"**{title}**")
+                st.caption(text)
 
 
 def render_results(result: dict) -> None:
@@ -467,9 +604,9 @@ def render_results(result: dict) -> None:
 
     if mols:
         columns = st.columns(len(mols))
-        for column, entry in zip(columns, mols):
+        for i, (column, entry) in enumerate(zip(columns, mols)):
             with column:
-                with st.container(border=True):
+                with st.container(key=f"card-res-{i}"):
                     mol = Chem.MolFromSmiles(entry["smiles"])
                     if mol is not None:
                         st.image(Draw.MolToImage(mol, size=(400, 400)), width=220)
@@ -479,16 +616,17 @@ def render_results(result: dict) -> None:
                         lipinski_bars(entry["props"])
                     info = entry["druglike"]
                     if info:
+                        count = info["lipinski_violations"]
                         if info["passes_lipinski"]:
-                            st.success(f"Passes Lipinski ({info['lipinski_violations']} violation(s))")
+                            st.markdown(f'<span class="pill ok">✓ Passes Lipinski · {count} violation(s)</span>', unsafe_allow_html=True)
                         else:
-                            st.warning(f"{info['lipinski_violations']} Lipinski violations")
+                            st.markdown(f'<span class="pill bad">✗ {count} Lipinski violations</span>', unsafe_allow_html=True)
 
     if ctx["similarity"]:
         sim = ctx["similarity"]
-        with st.container(border=True):
+        with st.container(key="card-sim"):
             st.metric(f"Tanimoto similarity: {sim['a']} vs {sim['b']}", sim["score"])
-            st.progress(min(max(sim["score"], 0.0), 1.0))
+            st.markdown(meter_html("Similarity", f"{sim['score']} / 1", sim["score"], "sim"), unsafe_allow_html=True)
             st.caption(f"Interpretation: {sim['level']} (Morgan fingerprints, radius 2).")
 
     tab_explain, tab_props, tab_steps = st.tabs(["💬 Explanation", "📊 Properties", "🔧 Agent steps"])
@@ -525,50 +663,8 @@ def render_results(result: dict) -> None:
     )
 
 
-GALLERY = [
-    ("Aspirin", "aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
-    ("Caffeine", "caffeine", "CN1C=NC2=C1C(=O)N(C(=O)N2C)C"),
-    ("Ibuprofen", "ibuprofen", "CC(C)Cc1ccc(cc1)C(C)C(=O)O"),
-    ("Paracetamol", "paracetamol", "CC(=O)Nc1ccc(O)cc1"),
-]
-
-
-@st.cache_data(show_spinner=False)
-def gallery_image(smiles: str):
-    return Draw.MolToImage(Chem.MolFromSmiles(smiles), size=(300, 300))
-
-
-def render_landing() -> None:
-    st.subheader("Try a popular molecule")
-    columns = st.columns(len(GALLERY))
-    for column, (label, query, smiles) in zip(columns, GALLERY):
-        with column:
-            with st.container(border=True):
-                st.image(gallery_image(smiles), width=140)
-                st.markdown(f"**{label}**")
-                st.button("Explain", on_click=set_query, args=(query,), key=f"gallery_{label}")
-    st.button(
-        "⚖️ Compare ibuprofen vs naproxen",
-        on_click=set_query,
-        args=("Compare ibuprofen and naproxen",),
-        key="gallery_compare",
-    )
-
-    st.subheader("How it works")
-    steps = [
-        ("🔎 Look up", "Finds your molecule on PubChem from its name."),
-        ("🧮 Calculate", "RDKit works out weight, logP, polarity and drug-likeness."),
-        ("💬 Explain", "The AI agent turns the numbers into a plain-language explanation."),
-    ]
-    for column, (title, text) in zip(st.columns(len(steps)), steps):
-        with column:
-            with st.container(border=True):
-                st.markdown(f"**{title}**")
-                st.caption(text)
-
-
 def main() -> None:
-    st.markdown(HERO_HTML, unsafe_allow_html=True)
+    st.markdown(build_css() + HERO_HTML, unsafe_allow_html=True)
 
     api_key = get_secret("GROQ_API_KEY")
     if not api_key:
